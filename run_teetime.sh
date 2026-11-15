@@ -8,6 +8,10 @@ set -eo pipefail
 # Load credentials (ELDORADO_LOGIN/PASSWORD, GOOGLE_EMAIL/APP_PASSWORD, STOCKS_DIR)
 source "$HOME/.bash_profile"
 
+# Keep the Mac awake for the WHOLE script (booking + email). On 11/15 it slept at
+# 06:00:16, the instant the booker exited, and the Gmail send hung on a dead socket.
+/usr/bin/caffeinate -i -s -w $$ &
+
 # ── Mode ──────────────────────────────────────────────────────────────────────
 # 0 = dry run (opens each slot, verifies, releases — never clicks Finish Booking)
 # 1 = live booking
@@ -50,7 +54,7 @@ msg["Subject"] = subject
 msg["From"]    = user
 msg["To"]      = user
 try:
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as s:
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
         s.login(user, pw)
         s.sendmail(user, [user], msg.as_string())
     print(f"alert sent: {subject}")
