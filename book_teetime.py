@@ -17,8 +17,11 @@ import datetime as dt
 import itertools
 import os
 import re
+import smtplib
 import sys
+import threading
 import time
+from email.mime.text import MIMEText
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -41,6 +44,33 @@ SHOT_DIR = Path(__file__).resolve().parent / "logs" / "shots"
 
 def log(msg):
     print(f"[{dt.datetime.now():%H:%M:%S.%f}"[:-3] + f"] {msg}", flush=True)
+
+
+# Filled in while running; used for the RESULT/REASON lines and the emails.
+FAIL_NOTES = []        # why individual Book attempts failed, e.g. "10:30 AM: taken by another member"
+CONFIRMATIONS = {}     # tee time -> confirmation code (live mode)
+
+
+def send_email(subject, body):
+    """Email GOOGLE_EMAIL (same account/app password the runner uses). Never raises."""
+    user = os.environ.get("GOOGLE_EMAIL", "")
+    pw = os.environ.get("GOOGLE_APP_PASSWORD", "")
+    if not (user and pw):
+        log("email skipped: GOOGLE_EMAIL/GOOGLE_APP_PASSWORD not set")
+        return
+    msg = MIMEText(body)
+    msg["Subject"], msg["From"], msg["To"] = subject, user, user
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+            smtp.login(user, pw)
+            smtp.sendmail(user, [user], msg.as_string())
+        log(f"email sent: {subject}")
+    except Exception as e:
+        log(f"email failed ({subject}): {e}")
+
+
+def fmt(t):
+    return f"{t:%I:%M %p}".lstrip("0")
 
 
 def minutes(t):
@@ -196,8 +226,10 @@ def book_slot(page, date, t, btn, live):
         snap(page, f"book_click_{t:%H%M}")
         if "Unable to Book" in page.content():
             log(f"{label}: Unable to Book — taken or locked by someone else's booking in progress")
+            FAIL_NOTES.append(f"{fmt(t)}: site said 'Unable to Book' (another member took it or was mid-booking)")
         else:
             log(f"{label}: Book did not open details page ({page.url}) — slot likely taken")
+            FAIL_NOTES.append(f"{fmt(t)}: Book did not open the details page (slot likely taken)")
         page.goto(f"{BASE}/Browse")
         page.wait_for_load_state("networkidle")
         return False
@@ -208,6 +240,7 @@ def book_slot(page, date, t, btn, live):
     if want_time not in body or want_date not in body:
         snap(page, f"details_mismatch_{t:%H%M}")
         log(f"{label}: details page does not show {want_date} {want_time} — releasing")
+        FAIL_NOTES.append(f"{fmt(t)}: details page showed a different date/time, so it was released")
         release_lock(page)
         return False
 
@@ -223,11 +256,13 @@ def book_slot(page, date, t, btn, live):
     snap(page, f"finished_{t:%H%M}")
     if "/BookingConfirmation/" not in page.url:
         log(f"{label}: Finish Booking did not reach confirmation page ({page.url})")
+        FAIL_NOTES.append(f"{fmt(t)}: Finish Booking was clicked but no confirmation page appeared")
         if "/ReservationDetails" in page.url:
             release_lock(page)
         return False
     code = page.url.split("/BookingConfirmation/")[1].split("?")[0]
     log(f"{label}: BOOKED — confirmation {code}")
+    CONFIRMATIONS[t] = code
     page.goto(f"{BASE}/Browse")
     page.wait_for_load_state("networkidle")
     return True
@@ -251,6 +286,9 @@ def main():
     ap.add_argument("--target", help="override target time, e.g. 10:30")
     ap.add_argument("--tab", type=int, help="override tee sheet tab: 1=Early AM, 2=Late AM, 3=Afternoon")
     ap.add_argument("--poll-seconds", type=int, default=POLL_SECONDS, help="give up after this long")
+    ap.add_argument("--stop-at", help="HH:MM:SS wall-clock time to give up (overrides --poll-seconds)")
+    ap.add_argument("--poll-interval", type=float, default=1.0,
+                    help="seconds between tee-sheet checks while nothing is bookable (aligned to --wait-until)")
     args = ap.parse_args()
 
     global WINDOW_START, WINDOW_END, TARGET_TIME, PERIOD_TAB
@@ -277,6 +315,11 @@ def main():
                 start = dt.datetime.combine(dt.date.today(), dt.time(h, m, s))
             secs_to_start = max(0.0, (start - dt.datetime.now()).total_seconds()) if start else 0.0
             deadline = time.monotonic() + secs_to_start + args.poll_seconds
+            if args.stop_at:
+                h, m, s = map(int, args.stop_at.split(":"))
+                stop = dt.datetime.combine(dt.date.today(), dt.time(h, m, s))
+                deadline = time.monotonic() + max(0.0, (stop - dt.datetime.now()).total_seconds())
+                log(f"will keep trying until {stop:%H:%M:%S}, every {args.poll_interval:g}s")
 
             login_with_retry(page, deadline)
             if args.live:
@@ -287,7 +330,32 @@ def main():
                 log(f"waiting until {start:%H:%M:%S}")
                 wait_until(start)
 
+            # "Started" email, sent in the background so it can't delay the first check.
+            stop_txt = f"{dt.datetime.now() + dt.timedelta(seconds=deadline - time.monotonic()):%I:%M:%S %p}".lstrip("0")
+            started_mail = threading.Thread(target=send_email, args=(
+                f"⛳ Tee time booker started ({mode}) — {date:%a %m/%d}",
+                f"Started trying to book at {dt.datetime.now():%I:%M:%S %p}.\n\n"
+                f"Goal: {NUM_SLOTS} tee times x {PLAYERS} players on {date:%A %m/%d/%Y}\n"
+                f"Window: {fmt(WINDOW_START)} - {fmt(WINDOW_END)} (aiming near {fmt(TARGET_TIME)})\n"
+                f"Checking every {args.poll_interval:g}s until {stop_txt}.\n"
+                + (f"Already reserved in window: {', '.join(fmt(t) for t in booked)}\n" if booked else "")
+                + "\nYou'll get another email when it finishes."))
+            started_mail.start()
+
+            def pause():
+                # Sleep to the next poll tick. Ticks are aligned to `start` (e.g. 05:57:00 + k*15s),
+                # so one check lands exactly on 06:00:00 no matter how long each sheet load takes.
+                if args.poll_interval <= 1 or not start:
+                    time.sleep(args.poll_interval)
+                    return
+                elapsed = (dt.datetime.now() - start).total_seconds()
+                nxt = start + dt.timedelta(seconds=(int(elapsed // args.poll_interval) + 1) * args.poll_interval)
+                remaining = min((nxt - dt.datetime.now()).total_seconds(), deadline - time.monotonic())
+                if remaining > 0:
+                    time.sleep(remaining)
+
             polls = errors = 0
+            seen_open = set()   # every in-window time that ever showed a Book button
             cooldown = {}  # slot time -> monotonic time it may be retried
             while len(booked) < NUM_SLOTS and time.monotonic() < deadline:
                 try:
@@ -298,12 +366,13 @@ def main():
                         open_slots.pop(t, None)
                     picks = choose_slots(open_slots.keys(), booked, NUM_SLOTS - len(booked))
                     if not picks:
-                        if polls == 1 or polls % 30 == 0:
+                        if args.poll_interval >= 5 or polls == 1 or polls % 30 == 0:
                             log(f"no open slots in window yet (poll {polls})")
                         if polls == 1:
                             snap(page, "first_poll_empty")  # shows whether times were taken or not yet posted
-                        time.sleep(1)
+                        pause()
                         continue
+                    seen_open.update(open_slots)
                     log("open: " + ", ".join(f"{t:%H:%M}" for t in sorted(open_slots, key=minutes))
                         + " -> picking " + ", ".join(f"{t:%H:%M}" for t in picks))
                     # Book only the first pick, then re-read the sheet so later picks adapt to what's left.
@@ -350,12 +419,32 @@ def main():
                 snap(page, "error")
             except Exception:
                 pass
+            if isinstance(e, BadCredentials):
+                log("REASON: the club website rejected the login name/password "
+                    "(ELDORADO_LOGIN / ELDORADO_PASSWORD in ~/.bash_profile)")
+            else:
+                log(f"REASON: the booker crashed: {e}")
             raise
         finally:
             browser.close()
 
-    summary = ", ".join(f"{t:%I:%M %p}".lstrip("0") for t in sorted(booked, key=minutes)) or "none"
+    summary = ", ".join(
+        fmt(t) + (f" (confirmation {CONFIRMATIONS[t]})" if t in CONFIRMATIONS else "")
+        for t in sorted(booked, key=minutes)) or "none"
     log(f"RESULT ({mode}) {date:%a %m/%d/%Y}: {len(booked)}/{NUM_SLOTS} slots -> {summary}")
+    if len(booked) < NUM_SLOTS:
+        window = f"{fmt(WINDOW_START)}-{fmt(WINDOW_END)}"
+        if not seen_open - set(booked):
+            why = (f"no {'other ' if booked else ''}open tee times between {window} showed up in {polls} checks "
+                   f"before the stop time (the sheet may not have opened yet, or every time in the window was already taken)")
+        else:
+            why = (f"open times were seen ({', '.join(fmt(t) for t in sorted(seen_open, key=minutes))}) "
+                   f"but booking them failed")
+            if FAIL_NOTES:
+                why += ": " + "; ".join(dict.fromkeys(FAIL_NOTES))
+        if errors:
+            why += f". There were also {errors} page errors while checking (see log/screenshots)"
+        log(f"REASON: {why}")
     return 0 if booked else 1
 
 

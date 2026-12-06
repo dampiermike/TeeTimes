@@ -1,6 +1,6 @@
 #!/bin/bash
 # Eldorado CC tee time booker — weekly runner (launchd: com.teetime.weekly, Sun 5:57 AM).
-# Logs in early, waits for the 6:00:00 AM tee sheet release, books next Sunday.
+# Logs in early, tries every 15s from 5:57:00 to 6:05:00 (sheet opens 6:00), books next Sunday.
 # Logs to logs/teetime-YYYY-MM-DD_HHMMSS.log and emails the result.
 
 set -eo pipefail
@@ -10,13 +10,25 @@ source "$HOME/.bash_profile"
 
 # Keep the Mac awake for the WHOLE script (booking + email). On 11/15 it slept at
 # 06:00:16, the instant the booker exited, and the Gmail send hung on a dead socket.
-/usr/bin/caffeinate -i -s -w $$ &
+# The guard also forces a full wake and waits for Wi-Fi: on 11/22 and 11/29 the
+# job fired in a DarkWake with no IP and failed 41 logins (ERR_ADDRESS_INVALID).
+# Reliability guard (see ~/stocks/job_guard.sh): force a full wake, stay awake,
+# wait for a working network, watchdog after 60 min, iMessage alerts.
+if [ -f "$HOME/stocks/job_guard.sh" ]; then
+    source "$HOME/stocks/job_guard.sh"
+    job_guard_start "TeeTime" 60 || exit 1
+else
+    echo "WARN: ~/stocks/job_guard.sh missing — running without wake/network/watchdog guard" >&2
+    imessage_alert() { :; }
+fi
 
 # ── Mode ──────────────────────────────────────────────────────────────────────
 # 0 = dry run (opens each slot, verifies, releases — never clicks Finish Booking)
 # 1 = live booking
-LIVE=0
-RELEASE_TIME="06:00:00"
+LIVE=1
+RELEASE_TIME="05:57:00"   # start trying (tee sheet normally opens 06:00:00)
+STOP_TIME="06:05:00"      # give up after this
+POLL_INTERVAL=15          # seconds between tries while nothing is open
 
 PROJECT_SUBDIR="TeeTime"
 
@@ -63,7 +75,7 @@ except Exception as e:
 ' "$subject" "$body_file" 2>&1 | grep -v -i "urllib3\|warnings.warn" || true
 }
 
-ARGS=(--wait-until "$RELEASE_TIME")
+ARGS=(--wait-until "$RELEASE_TIME" --stop-at "$STOP_TIME" --poll-interval "$POLL_INTERVAL")
 [ "$LIVE" = "1" ] && ARGS+=(--live)
 ARGS+=("$@")   # extra args for manual testing, e.g. --date 2026-11-15
 MODE_LABEL=$([ "$LIVE" = "1" ] && echo "LIVE" || echo "DRY RUN")
@@ -81,10 +93,30 @@ rc=${PIPESTATUS[0]}
 set -e
 
 RESULT_LINE="$(grep 'RESULT' "$LOG_FILE" | tail -n 1 | sed 's/^\[[^]]*\] //')"
+REASON="$(grep 'REASON: ' "$LOG_FILE" | tail -n 1 | sed 's/^.*REASON: //')"
+[ -z "$REASON" ] && [ -z "$RESULT_LINE" ] && REASON="the booker stopped without a result (rc=$rc) — see the log below"
 [ -z "$RESULT_LINE" ] && RESULT_LINE="no result (crashed — see log)"
+
+# Booked tee times, one per line, e.g. "10:30 AM (confirmation ABC123)"
+BOOKED_LIST="$(echo "$RESULT_LINE" | sed -n 's/.*slots -> //p' | sed 's/), /)\n/g; s/ AM, / AM\n/g; s/ PM, / PM\n/g')"
+SLOT_COUNT="$(echo "$RESULT_LINE" | sed -n 's/.*: \([0-9]*\/[0-9]*\) slots.*/\1/p')"
+TEE_DAY="$(echo "$RESULT_LINE" | sed -n 's/^RESULT ([^)]*) \([^:]*\):.*/\1/p')"
 
 alert_body="/tmp/${PROJECT_SUBDIR}_$$.txt"
 {
+    if [ "$rc" -eq 0 ]; then
+        echo "BOOKED $SLOT_COUNT tee times for $TEE_DAY:"
+        echo "$BOOKED_LIST" | sed 's/^/  • /'
+        if [ -n "$REASON" ]; then
+            echo ""
+            echo "Why not all of them: $REASON"
+        fi
+    else
+        echo "NOT BOOKED${TEE_DAY:+ for $TEE_DAY}."
+        echo ""
+        echo "Why: $REASON"
+    fi
+    echo ""
     echo "$RESULT_LINE"
     echo ""
     echo "Timestamp: $(date)"
@@ -95,9 +127,14 @@ alert_body="/tmp/${PROJECT_SUBDIR}_$$.txt"
 } > "$alert_body"
 
 if [ "$rc" -eq 0 ]; then
-    send_alert "⛳ Tee times ($MODE_LABEL): ${RESULT_LINE#*) }" "$alert_body"
+    if [ -n "$REASON" ]; then
+        send_alert "⚠️ Tee times PARTLY booked ($MODE_LABEL) $TEE_DAY: $SLOT_COUNT — $(echo "$BOOKED_LIST" | sed 's/ (confirmation [^)]*)//' | paste -sd, - | sed 's/,/, /g')" "$alert_body"
+    else
+        send_alert "✅ Tee times BOOKED ($MODE_LABEL) $TEE_DAY: $(echo "$BOOKED_LIST" | sed 's/ (confirmation [^)]*)//' | paste -sd, - | sed 's/,/, /g')" "$alert_body"
+    fi
 else
-    send_alert "❌ Tee time booking FAILED ($MODE_LABEL, rc=$rc)" "$alert_body"
+    imessage_alert "❌ Tee time booking FAILED ($MODE_LABEL, rc=$rc) — check logs"
+    send_alert "❌ Tee times NOT booked ($MODE_LABEL)${TEE_DAY:+ $TEE_DAY} — $(echo "$REASON" | cut -c1-90)" "$alert_body"
 fi
 rm -f "$alert_body"
 exit "$rc"
