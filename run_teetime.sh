@@ -1,6 +1,6 @@
 #!/bin/bash
 # Eldorado CC tee time booker — weekly runner (launchd: com.teetime.weekly, Sun 5:57 AM).
-# Logs in early, tries every 15s from 5:57:00 to 6:05:00 (sheet opens 6:00), books next Sunday.
+# Logs in early, tries every 15s from 5:57:00 to 6:05:00, nonstop 5:59:55-6:01:00 (sheet opens ~6:00:02), books next Sunday.
 # Logs to logs/teetime-YYYY-MM-DD_HHMMSS.log and emails the result.
 
 set -eo pipefail
@@ -29,6 +29,7 @@ LIVE=1
 RELEASE_TIME="05:57:00"   # start trying (tee sheet normally opens 06:00:00)
 STOP_TIME="06:05:00"      # give up after this
 POLL_INTERVAL=15          # seconds between tries while nothing is open
+BURST="05:59:55-06:01:00" # check nonstop around the release (11/15 the sheet opened ~06:00:02)
 
 PROJECT_SUBDIR="TeeTime"
 
@@ -75,7 +76,7 @@ except Exception as e:
 ' "$subject" "$body_file" 2>&1 | grep -v -i "urllib3\|warnings.warn" || true
 }
 
-ARGS=(--wait-until "$RELEASE_TIME" --stop-at "$STOP_TIME" --poll-interval "$POLL_INTERVAL")
+ARGS=(--wait-until "$RELEASE_TIME" --stop-at "$STOP_TIME" --poll-interval "$POLL_INTERVAL" --burst "$BURST")
 [ "$LIVE" = "1" ] && ARGS+=(--live)
 ARGS+=("$@")   # extra args for manual testing, e.g. --date 2026-11-15
 MODE_LABEL=$([ "$LIVE" = "1" ] && echo "LIVE" || echo "DRY RUN")

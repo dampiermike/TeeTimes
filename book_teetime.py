@@ -34,7 +34,7 @@ WINDOW_START = dt.time(10, 15)  # earliest acceptable tee time
 WINDOW_END = dt.time(11, 15)    # latest acceptable tee time
 TARGET_TIME = dt.time(10, 30)   # tie-breaker: first slot closest to this
 NUM_SLOTS = 3                   # tee times to book
-PLAYERS = 4                     # players per tee time
+PLAYERS = 5                     # players per tee time
 PERIOD_TAB = 2                  # 1=Early AM, 2=Late AM, 3=Afternoon
 POLL_SECONDS = 600              # keep polling for open slots this long after start
 SLOT_COOLDOWN = 45              # after a failed Book, skip that slot this long (another member may hold its lock)
@@ -174,11 +174,14 @@ def load_sheet(page, date):
             if (!dp || !dd) return false;
             dp.value(new Date(y, m - 1, d)); dp.trigger('change');
             dd.value(String(players)); dd.trigger('change');
+            if (String(dd.value()) !== String(players)) return 'players';
             const v = dp.value();
             return !!v && v.getFullYear() === y && v.getMonth() === m - 1 && v.getDate() === d;
         }""",
         [date.year, date.month, date.day, PLAYERS],
     )
+    if ok == "players":
+        raise RuntimeError(f"tee sheet's player dropdown does not accept {PLAYERS} players")
     if not ok:
         # Date is past the picker's max (set at page load) — reload so the max moves forward.
         page.goto(f"{BASE}/Browse")
@@ -289,6 +292,8 @@ def main():
     ap.add_argument("--stop-at", help="HH:MM:SS wall-clock time to give up (overrides --poll-seconds)")
     ap.add_argument("--poll-interval", type=float, default=1.0,
                     help="seconds between tee-sheet checks while nothing is bookable (aligned to --wait-until)")
+    ap.add_argument("--burst", help="HH:MM:SS-HH:MM:SS: check nonstop (no pause) inside this window, "
+                                    "e.g. 05:59:55-06:01:00 around the 6:00 release")
     args = ap.parse_args()
 
     global WINDOW_START, WINDOW_END, TARGET_TIME, PERIOD_TAB
@@ -342,7 +347,20 @@ def main():
                 + "\nYou'll get another email when it finishes."))
             started_mail.start()
 
+            burst = None
+            if args.burst:
+                b0, b1 = (dt.datetime.combine(dt.date.today(), dt.time.fromisoformat(x))
+                          for x in args.burst.split("-"))
+                burst = (b0, b1)
+                log(f"nonstop checking {b0:%H:%M:%S}-{b1:%H:%M:%S}")
+
+            def in_burst():
+                return burst is not None and burst[0] <= dt.datetime.now() < burst[1]
+
             def pause():
+                # Inside the burst window: no pause, check again immediately (each sheet load ~1s).
+                if in_burst():
+                    return
                 # Sleep to the next poll tick. Ticks are aligned to `start` (e.g. 05:57:00 + k*15s),
                 # so one check lands exactly on 06:00:00 no matter how long each sheet load takes.
                 if args.poll_interval <= 1 or not start:
@@ -350,6 +368,8 @@ def main():
                     return
                 elapsed = (dt.datetime.now() - start).total_seconds()
                 nxt = start + dt.timedelta(seconds=(int(elapsed // args.poll_interval) + 1) * args.poll_interval)
+                if burst and dt.datetime.now() < burst[0] < nxt:
+                    nxt = burst[0]   # never sleep past the start of the burst
                 remaining = min((nxt - dt.datetime.now()).total_seconds(), deadline - time.monotonic())
                 if remaining > 0:
                     time.sleep(remaining)
@@ -366,7 +386,8 @@ def main():
                         open_slots.pop(t, None)
                     picks = choose_slots(open_slots.keys(), booked, NUM_SLOTS - len(booked))
                     if not picks:
-                        if args.poll_interval >= 5 or polls == 1 or polls % 30 == 0:
+                        if (polls == 1 or polls % 30 == 0
+                                or (args.poll_interval >= 5 and not in_burst())):
                             log(f"no open slots in window yet (poll {polls})")
                         if polls == 1:
                             snap(page, "first_poll_empty")  # shows whether times were taken or not yet posted
