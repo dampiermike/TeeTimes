@@ -31,6 +31,10 @@ STOP_TIME="06:05:00"      # give up after this
 POLL_INTERVAL=15          # seconds between tries while nothing is open
 BURST="05:59:55-06:01:00" # check nonstop around the release (11/15 the sheet opened ~06:00:02)
 
+# Text the "Sunday Funday Group" iMessage/RCS group when tee times are booked (LIVE runs only).
+GROUP_TEXT=1                                            # 0 = don't text the group
+GROUP_CHAT_ID="any;+;51d22c832a0449b598b7025c3554ef4c"  # Messages chat id of "Sunday Funday Group"
+
 PROJECT_SUBDIR="TeeTime"
 
 if [ -z "$STOCKS_DIR" ]; then
@@ -74,6 +78,23 @@ try:
 except Exception as e:
     print(f"alert email failed: {e}", file=sys.stderr)
 ' "$subject" "$body_file" 2>&1 | grep -v -i "urllib3\|warnings.warn" || true
+}
+
+# ── Group text helper ─────────────────────────────────────────────────────────
+# Usage: group_text "message"   — sends to GROUP_CHAT_ID via Messages, 60s timeout.
+group_text() {
+    [ "$GROUP_TEXT" = "1" ] || { echo "group_text: disabled"; return 0; }
+    /usr/bin/osascript - "$GROUP_CHAT_ID" "$1" >/dev/null 2>&1 <<'APPLESCRIPT' &
+on run argv
+    tell application "Messages" to send (item 2 of argv) to chat id (item 1 of argv)
+end run
+APPLESCRIPT
+    local pid=$! i=0
+    while kill -0 "$pid" 2>/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null; echo "group_text: timed out" >&2; return 1
+    fi
+    if wait "$pid"; then echo "group text sent: $1"; else echo "group_text: send failed" >&2; return 1; fi
 }
 
 ARGS=(--wait-until "$RELEASE_TIME" --stop-at "$STOP_TIME" --poll-interval "$POLL_INTERVAL" --burst "$BURST")
@@ -126,6 +147,12 @@ alert_body="/tmp/${PROJECT_SUBDIR}_$$.txt"
     echo "─── Log ───"
     tail -n 40 "$LOG_FILE"
 } > "$alert_body"
+
+if [ "$rc" -eq 0 ] && [ "$LIVE" = "1" ] && [ -n "$BOOKED_LIST" ]; then
+    TIMES="$(echo "$BOOKED_LIST" | sed 's/ (confirmation [^)]*)//' | paste -sd, - | sed 's/,/, /g')"
+    group_text "⛳ Tee times booked for ${TEE_DAY%/*}: $TIMES" \
+        || imessage_alert "⚠️ Tee times booked but the Sunday Funday group text failed"
+fi
 
 if [ "$rc" -eq 0 ]; then
     if [ -n "$REASON" ]; then
