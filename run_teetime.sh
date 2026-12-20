@@ -114,8 +114,8 @@ set +e
 rc=${PIPESTATUS[0]}
 set -e
 
-RESULT_LINE="$(grep 'RESULT' "$LOG_FILE" | tail -n 1 | sed 's/^\[[^]]*\] //')"
-REASON="$(grep 'REASON: ' "$LOG_FILE" | tail -n 1 | sed 's/^.*REASON: //')"
+RESULT_LINE="$(grep 'RESULT' "$LOG_FILE" | tail -n 1 | sed 's/^\[[^]]*\] //' || true)"
+REASON="$(grep 'REASON: ' "$LOG_FILE" | tail -n 1 | sed 's/^.*REASON: //' || true)"
 [ -z "$REASON" ] && [ -z "$RESULT_LINE" ] && REASON="the booker stopped without a result (rc=$rc) — see the log below"
 [ -z "$RESULT_LINE" ] && RESULT_LINE="no result (crashed — see log)"
 
